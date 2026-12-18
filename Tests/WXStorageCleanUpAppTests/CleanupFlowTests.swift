@@ -58,20 +58,25 @@ import WXStorageCleanUpCore
         XCTAssertFalse(model.showingConnection)
     }
 
-    func testScanRestoresSavedIndexOrPromptsWhenSavedIndexIsUnavailable() async throws {
+    func testSavedConnectionWaitsForWeChatToQuitOrPromptsWithoutKeys() async throws {
         let temporary = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appendingPathComponent("SavedScanFlow-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temporary) }
         let demo = try DemoFactory.create(parent: temporary)
         let store = AccountConnectionStore(directory: temporary.appendingPathComponent("connections"))
-        for valid in [true, false] {
-            try store.save(accountID: demo.accountID, root: demo.root,
-                snapshot: valid ? demo.snapshot : temporary.appendingPathComponent("missing-snapshot"))
-            let model = AppModel(cleanup: CleanupService(journalDirectory: temporary.appendingPathComponent("journal")), connectionStore: store)
+        try store.save(accountID: demo.accountID, root: demo.root)
+        for hasKeys in [false, true] {
+            let keys = store.keyFile(root: demo.root, accountID: demo.accountID)
+            if hasKeys { try Data("{}".utf8).write(to: keys) }
+            // WeChat is running, so a saved connection is never refreshed automatically: WeChat is not quit for it.
+            let model = AppModel(cleanup: CleanupService(journalDirectory: temporary.appendingPathComponent("journal")),
+                                 connectionStore: store, weChatIsRunning: { true })
             model.scan(demo.root, demo: false)
             try await waitUntilIdle(model)
-            XCTAssertEqual(model.showingConnection, !valid)
-            XCTAssertEqual(model.indexes[demo.accountID] != nil, valid)
+            XCTAssertNil(model.indexes[demo.accountID])
+            XCTAssertTrue(model.showingConnection)
+            XCTAssertEqual(model.connectionStatus[demo.accountID], hasKeys ? "需刷新连接" : nil)
+            if hasKeys { XCTAssertTrue(model.status.contains("无需重新登录")) }
         }
     }
 

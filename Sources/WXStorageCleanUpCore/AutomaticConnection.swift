@@ -66,10 +66,31 @@ public struct AutomaticConnectionResult: Sendable {
 public struct AutomaticConnection: Sendable {
     public let store: AccountConnectionStore
     public let workingDirectory: URL
+    /// Each session holds a re-signed copy of WeChat (about as large as WeChat itself). It lives in the
+    /// system's temporary folder, so macOS still removes it if this app quits before it can.
+    public static var defaultWorkingDirectory: URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("WeChatStorage/KeyCapture")
+    }
+    /// Where versions before 0.3.17 kept sessions; a session whose temporary WeChat did not quit stayed there.
+    public static var legacyWorkingDirectory: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/WeChatStorage/KeyCapture")
+    }
     public init(store: AccountConnectionStore = AccountConnectionStore(),
-                workingDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
-                    .appendingPathComponent("Library/Application Support/WeChatStorage/KeyCapture")) {
+                workingDirectory: URL = AutomaticConnection.defaultWorkingDirectory) {
         self.store = store; self.workingDirectory = workingDirectory
+    }
+
+    /// Removes sessions left by an interrupted connection, in the current and legacy folders.
+    /// A session younger than `grace`, or one a process still runs from, is kept.
+    @discardableResult
+    public static func pruneSessions(now: Date = Date(), grace: TimeInterval = 3600) -> Int {
+        pruneSessions(in: [defaultWorkingDirectory, legacyWorkingDirectory], now: now, grace: grace,
+                      isInUse: TemporaryApplicationCloser.isInUse)
+    }
+    static func pruneSessions(in folders: [URL], now: Date, grace: TimeInterval, isInUse: (URL) -> Bool) -> Int {
+        Set(folders.map { $0.standardizedFileURL }).reduce(0) {
+            $0 + AccountConnectionStore.removeStaleFolders(in: $1, now: now, grace: grace, keep: isInUse)
+        }
     }
     public static var helperURL: URL? {
         let bundled = Bundle.main.resourceURL?.appendingPathComponent("key_capture.py")
@@ -106,7 +127,8 @@ public struct AutomaticConnection: Sendable {
         return FileManager.default.fileExists(atPath: fallback.path, isDirectory: &isDirectory) && isDirectory.boolValue ? fallback : nil
     }
 
-    public func connect(account: Account, inventory: Inventory,
+    /// `reuseOnly`: refresh with the saved keys only. Never opens a temporary WeChat and never quits a running one.
+    public func connect(account: Account, inventory: Inventory, reuseOnly: Bool = false,
                         progress: @escaping @Sendable (AutomaticConnectionProgress) -> Void) throws -> AutomaticConnectionResult {
         guard let helper = Self.helperURL, let application = Self.installedApplication() else {
             throw StorageError.invalid("未找到原版微信应用或本地连接组件。")
@@ -130,6 +152,10 @@ public struct AutomaticConnection: Sendable {
             throw StorageError.invalid("该账号的本地连接缓存无法验证，请确认选择的是当前使用的微信数据目录和账号。")
         }
         let reused = readiness.status == 0
+        if reuseOnly {
+            guard reused else { throw StorageError.invalid("已保存的密钥已不足以连接所选账号，请点击自动连接重新获取。") }
+            guard !WeChatProcess.isRunning() else { throw StorageError.invalid("微信正在运行。退出微信后点击自动连接，即可用已保存的密钥刷新，无需重新登录。") }
+        }
         if !reused {
             let pythonPathBytes = try LocalCommand.require("/usr/bin/xcrun", ["lldb", "-P"])
             guard let pythonPath = String(data: pythonPathBytes, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !pythonPath.isEmpty else {
@@ -152,7 +178,7 @@ public struct AutomaticConnection: Sendable {
             let originalExecutableHash = try IndexReader.digest(originalExecutable)
             _ = try LocalCommand.require("/usr/bin/codesign", ["--verify", "--deep", "--strict", application.path])
             let shadow = session.appendingPathComponent("WeChat.app")
-            _ = try LocalCommand.require("/usr/bin/ditto", [application.path, shadow.path], timeout: 120)
+            _ = try LocalCommand.require("/usr/bin/ditto", ["--clone", application.path, shadow.path], timeout: 120)
             let entitlements = session.appendingPathComponent("debug.plist")
             let dictionary = ["com.apple.security.get-task-allow": true,
                               "com.apple.security.cs.disable-library-validation": true]
@@ -184,7 +210,9 @@ public struct AutomaticConnection: Sendable {
             progress(.init(phase: "正在退出临时微信，已验证的本地密钥会保留…", verified: verified, total: total))
             let exit = TemporaryApplicationCloser().close(shadow)
             if exit != .closed {
+                // The copy is still in use: remove it as soon as its last process quits.
                 keepSession = true
+                TemporaryApplicationCloser.removeWhenClosed(session, application: shadow)
                 throw StorageError.invalid(exit.failureMessage(application: shadow, captureError: captureError, verified: verified, total: total))
             }
             _ = try? LocalCommand.require("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
@@ -210,16 +238,14 @@ public struct AutomaticConnection: Sendable {
             destination: store.snapshotDirectory, progress: { text in
             progress(.init(phase: text, verified: names.count, total: names.count))
         })
-        // Only the snapshot a saved connection uses is kept; a failed connection leaves none behind.
-        var saved = false
-        defer { if !saved { store.removeSnapshot(snapshot) } }
+        // The index is read into memory once; the plaintext snapshot, as large as the chat
+        // databases, is never kept. The next connection rebuilds it from the saved keys.
+        defer { store.removeSnapshot(snapshot) }
         let index = try IndexReader.load(snapshot: snapshot, account: freshAccount, inventory: fresh,
             digestCache: store.digestCacheFile(root: fresh.root, accountID: account.id), progress: { text in
             progress(.init(phase: text, verified: names.count, total: names.count))
         })
-        try store.save(accountID: account.id, root: fresh.root, snapshot: snapshot)
-        saved = true
-        store.pruneUnusedSnapshots()
+        try store.save(accountID: account.id, root: fresh.root)
         progress(.init(phase: "所选账号已连接", verified: names.count, total: names.count))
         return AutomaticConnectionResult(inventory: fresh, index: index, reusedKeys: reused)
     }

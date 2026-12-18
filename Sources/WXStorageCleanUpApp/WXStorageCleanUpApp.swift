@@ -43,8 +43,12 @@ import WXStorageCleanUpCore
                 exit(0)
             } catch { fputs("扫描失败：\(error.localizedDescription)\n", stderr); exit(1) }
         }
-        // Keep only the snapshots saved connections use; earlier versions left one behind per connection.
-        Task.detached(priority: .utility) { AccountConnectionStore().pruneUnusedSnapshots() }
+        // Snapshots and temporary WeChat copies are deleted when a connection ends. This removes what an
+        // interrupted connection left, and what earlier versions kept in Application Support.
+        Task.detached(priority: .utility) {
+            AccountConnectionStore().pruneSnapshots()
+            AutomaticConnection.pruneSessions()
+        }
     }
     var body: some Scene {
         WindowGroup("微空间") {

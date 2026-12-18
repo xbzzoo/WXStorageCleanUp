@@ -28,8 +28,8 @@ enum TemporaryApplicationExit: Equatable {
         }
         let cleanup: String
         switch self {
-        case .unableToInspect: cleanup = "无法确认临时微信的进程状态，已保留临时目录。"
-        case .stillRunning(let count): cleanup = "仍有 \(count) 个临时微信进程未退出，已保留临时目录。"
+        case .unableToInspect: cleanup = "无法确认临时微信的进程状态，临时副本暂时保留，确认退出后会自动删除。"
+        case .stillRunning(let count): cleanup = "仍有 \(count) 个临时微信进程未退出，临时副本会在它们退出后自动删除。"
         case .closed: return result
         }
         return result + "\n\n" + cleanup + "请对该临时窗口按 ⌘Q；若没有窗口，请在活动监视器中核对进程的路径后退出。原版微信未被重签名。\n临时位置：" + application.path
@@ -84,6 +84,25 @@ struct TemporaryApplicationCloser {
                 }
             }
             pause(0.1)
+        }
+    }
+
+    /// Whether any process of this user runs from inside `folder`. When processes cannot be listed, assumes so.
+    static func isInUse(_ folder: URL) -> Bool {
+        isInUse(folder, processes: systemSnapshot())
+    }
+    static func isInUse(_ folder: URL, processes: [TemporaryProcess]?) -> Bool {
+        guard let processes else { return true }
+        let prefix = folder.resolvingSymlinksInPath().path + "/"
+        return processes.contains { $0.id.executable.hasPrefix(prefix) }
+    }
+
+    /// Deletes `session` once no process runs from `application` inside it, checking in the background
+    /// while this app runs. If this app quits first, the next launch or macOS removes the temporary folder.
+    static func removeWhenClosed(_ session: URL, application: URL, interval: TimeInterval = 5) {
+        DispatchQueue.global(qos: .utility).async {
+            while isInUse(application) { Thread.sleep(forTimeInterval: interval) }
+            try? FileManager.default.removeItem(at: session)
         }
     }
 

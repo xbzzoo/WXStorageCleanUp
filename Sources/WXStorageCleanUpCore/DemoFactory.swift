@@ -14,8 +14,10 @@ public struct MultiAccountDemo: Sendable {
 }
 
 public enum DemoFactory {
-    public static func createMultiple(parent: URL = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/WeChatStorage/Demo"), nameSuffix: String = "", includeUnassigned: Bool = false,
+    public static var defaultParent: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/WeChatStorage/Demo")
+    }
+    public static func createMultiple(parent: URL = DemoFactory.defaultParent, nameSuffix: String = "", includeUnassigned: Bool = false,
         includeLegacy: Bool = false) throws -> MultiAccountDemo {
         let first = try create(parent: parent, nameSuffix: nameSuffix, includeUnassigned: includeUnassigned, includeLegacy: includeLegacy)
         let accountID = "demo_second_account"
@@ -41,8 +43,7 @@ public enum DemoFactory {
         return MultiAccountDemo(root: first.root, snapshots: [first.accountID: first.snapshot, accountID: snapshot])
     }
 
-    public static func create(parent: URL = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/WeChatStorage/Demo"), nameSuffix: String = "", includeUnassigned: Bool = false,
+    public static func create(parent: URL = DemoFactory.defaultParent, nameSuffix: String = "", includeUnassigned: Bool = false,
         includeLegacy: Bool = false) throws -> DemoEnvironment {
         let folder = parent.appendingPathComponent(UUID().uuidString)
         let root = folder.appendingPathComponent("Data")

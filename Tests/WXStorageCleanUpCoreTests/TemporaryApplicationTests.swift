@@ -109,4 +109,23 @@ final class TemporaryApplicationTests: XCTestCase {
         if result == .closed { child.waitUntilExit() }
         XCTAssertTrue(unrelated.isRunning)
     }
+
+    func testSessionIsInUseOnlyWhileAProcessRunsFromInsideIt() {
+        let session = URL(fileURLWithPath: "/fixture/session")
+        let inside = process(20, "/fixture/session/WeChat.app/Contents/MacOS/WeChat")
+        let sibling = process(21, "/fixture/session-other/WeChat.app/Contents/MacOS/WeChat")
+        XCTAssertTrue(TemporaryApplicationCloser.isInUse(session, processes: [inside, sibling]))
+        XCTAssertFalse(TemporaryApplicationCloser.isInUse(session, processes: [sibling]))
+        // When processes cannot be listed, the session is kept.
+        XCTAssertTrue(TemporaryApplicationCloser.isInUse(session, processes: nil))
+    }
+
+    func testRemoveWhenClosedDeletesTheSessionAfterItsLastProcessQuits() throws {
+        let session = FileManager.default.temporaryDirectory.appendingPathComponent("SessionRemoval-" + UUID().uuidString)
+        try FileSafety.privateDirectory(session.appendingPathComponent("WeChat.app"))
+        TemporaryApplicationCloser.removeWhenClosed(session, application: session.appendingPathComponent("WeChat.app"), interval: 0.05)
+        let deadline = Date().addingTimeInterval(5)
+        while FileManager.default.fileExists(atPath: session.path) && Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: session.path))
+    }
 }

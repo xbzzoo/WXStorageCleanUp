@@ -89,9 +89,15 @@ enum Page: String, CaseIterable, Identifiable {
     private let connectionStore: AccountConnectionStore
     private var switchingScope = false
     private var promptConnectionAfterScan = false
+    /// Accounts refreshed from saved keys this session, so a failed refresh is not retried after every rebuild.
+    private var refreshAttempted = Set<String>()
 
-    init(cleanup: CleanupService = CleanupService(), connectionStore: AccountConnectionStore = AccountConnectionStore()) {
-        self.cleanup = cleanup; self.connectionStore = connectionStore; records = cleanup.records()
+    private let weChatIsRunning: () -> Bool
+
+    init(cleanup: CleanupService = CleanupService(), connectionStore: AccountConnectionStore = AccountConnectionStore(),
+         weChatIsRunning: @escaping () -> Bool = WeChatProcess.isRunning) {
+        self.cleanup = cleanup; self.connectionStore = connectionStore; self.weChatIsRunning = weChatIsRunning
+        records = cleanup.records()
     }
     var appVersion: String {
         guard let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String else { return "开发版" }
@@ -176,20 +182,19 @@ enum Page: String, CaseIterable, Identifiable {
             if !changed { return }
             indexes[account.id] = nil; connectionStatus[account.id] = "需刷新连接"; rebuild()
         }
-        guard
-              let saved = connectionStore.saved(accountID: account.id, root: inventory.root) else { return }
-        let digests = connectionStore.digestCacheFile(root: inventory.root, accountID: account.id)
-        work("正在载入所选账号的本地索引…", operation: {
-            try IndexReader.load(snapshot: URL(fileURLWithPath: saved.snapshotPath), account: account, inventory: inventory, digestCache: digests)
-        }, success: { [self] index in
-            indexes[index.accountID] = index; connectionStatus[index.accountID] = "已连接"
-            rebuild(); status = "已切换到账号 \(account.id)"
-        }, failure: { [weak self] _ in
-            self?.connectionStatus[account.id] = "需刷新连接"
-            self?.errorMessage = nil
-            self?.status = "所选账号的索引已更新，点击自动连接可刷新"
-            self?.presentScanConnectionIfNeeded()
-        })
+        // No index is kept on disk between uses: a connected account is refreshed from its saved keys,
+        // automatically while WeChat is not running, which needs no login.
+        guard connectionStore.saved(accountID: account.id, root: inventory.root) != nil,
+              connectionStore.hasKeys(root: inventory.root, accountID: account.id) else { return }
+        let key = AccountConnectionStore.namespace(root: inventory.root, accountID: account.id)
+        if !refreshAttempted.contains(key), !weChatIsRunning() {
+            refreshAttempted.insert(key)
+            automaticallyConnect(reuseOnly: true)
+            return
+        }
+        if connectionStatus[account.id] == nil { connectionStatus[account.id] = "需刷新连接" }
+        status = "退出微信后点击自动连接，即可用已保存的密钥刷新聊天索引，无需重新登录"
+        presentScanConnectionIfNeeded()
     }
 
     private func presentScanConnectionIfNeeded() {
@@ -200,14 +205,15 @@ enum Page: String, CaseIterable, Identifiable {
         showingConnection = true
     }
 
-    func automaticallyConnect() {
+    /// `reuseOnly`: the automatic refresh with saved keys, which neither opens a temporary WeChat nor quits WeChat.
+    func automaticallyConnect(reuseOnly: Bool = false) {
         guard !busy, !isDemo, let inventory,
               let account = inventory.accounts.first(where: { $0.id == selectedAccount }) else { return }
         let connector = AutomaticConnection(store: connectionStore)
         captureVerified = 0; captureTotal = 0; connectionStatus[account.id] = "连接中"
         plan = nil
-        work("正在自动连接所选账号…", operation: { [self] in
-            try connector.connect(account: account, inventory: inventory) { progress in
+        work(reuseOnly ? "正在用已保存的密钥刷新所选账号的聊天索引…" : "正在自动连接所选账号…", operation: { [self] in
+            try connector.connect(account: account, inventory: inventory, reuseOnly: reuseOnly) { progress in
                 Task { @MainActor in
                     guard self.busy, self.selectedAccount == account.id, self.connectionStatus[account.id] == "连接中" else { return }
                     self.status = progress.phase; self.captureVerified = progress.verified; self.captureTotal = progress.total
@@ -215,12 +221,22 @@ enum Page: String, CaseIterable, Identifiable {
             }
         }, success: { [self] result in
             self.inventory = result.inventory; indexes[account.id] = result.index; connectionStatus[account.id] = "已连接"
-            rebuild(); showingConnection = false; page = .chats
+            rebuild(); showingConnection = false
+            if !reuseOnly { page = .chats }
             selectedConversation = analysis?.conversations.first(where: { $0.conversation.accountID == account.id })?.id
             status = "正在整理聊天与附件统计…"
-            notice = "账号 \(account.id) 已连接。微信保持退出，便于你核对附件并清理。"
+            notice = reuseOnly ? "已用保存的密钥刷新账号 \(account.id) 的聊天索引。"
+                : "账号 \(account.id) 已连接。微信保持退出，便于你核对附件并清理。"
         }, failure: { [weak self] error in
-            self?.connectionStatus[account.id] = error is CancellationError ? "已取消" : "未完成"
+            guard let self else { return }
+            if reuseOnly, !(error is CancellationError) {
+                // A refresh nobody clicked reports no error; the connection panel offers the full connection.
+                errorMessage = nil; connectionStatus[account.id] = "需刷新连接"
+                status = error.localizedDescription
+                presentScanConnectionIfNeeded()
+            } else {
+                connectionStatus[account.id] = error is CancellationError ? "已取消" : "未完成"
+            }
         })
     }
 
@@ -313,6 +329,8 @@ enum Page: String, CaseIterable, Identifiable {
     func loadDemo() {
         guard !busy else { return }
         work("正在创建独立的演示数据…", operation: {
+            // Each demo is a new folder; the previous one is not used again.
+            try? FileManager.default.removeItem(at: DemoFactory.defaultParent)
             let demo = try DemoFactory.createMultiple(includeUnassigned: true, includeLegacy: true)
             let inventory = try Scanner.scan(root: demo.root)
             let indexes = try inventory.accounts.map { account in

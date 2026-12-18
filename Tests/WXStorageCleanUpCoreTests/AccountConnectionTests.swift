@@ -11,53 +11,83 @@ final class AccountConnectionTests: XCTestCase {
     }
     override func tearDownWithError() throws { try? FileManager.default.removeItem(at: temporary) }
 
-    func testReconnectRemovesOnlyTheSupersededSnapshot() throws {
-        let store = AccountConnectionStore(directory: temporary.appendingPathComponent("connections"))
-        let root = temporary.appendingPathComponent("Data")
-        let snapshots = temporary.appendingPathComponent("Snapshots")
-        func snapshot() throws -> URL {
-            let url = snapshots.appendingPathComponent(UUID().uuidString).appendingPathComponent("db_storage")
-            try FileSafety.privateDirectory(url); return url
-        }
-        let first = try snapshot(), second = try snapshot(), other = try snapshot()
-        try store.save(accountID: "a", root: root, snapshot: first)
-        try store.save(accountID: "b", root: root, snapshot: other)
-        try store.save(accountID: "a", root: root, snapshot: second)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: first.deletingLastPathComponent().path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: second.path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: other.path))
-        XCTAssertEqual(store.saved(accountID: "a", root: root)?.snapshotPath, second.path)
-        // A previous snapshot outside the new snapshot's folder is never removed.
-        let outside = temporary.appendingPathComponent("elsewhere/\(UUID().uuidString)/db_storage")
-        try FileSafety.privateDirectory(outside)
-        try store.save(accountID: "c", root: root, snapshot: outside)
-        try store.save(accountID: "c", root: root, snapshot: try snapshot())
-        XCTAssertTrue(FileManager.default.fileExists(atPath: outside.path))
+    private func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
+
+    /// Writes a connection.json as versions before 0.3.17 did, naming the snapshot they kept.
+    private func saveLegacyConnection(_ store: AccountConnectionStore, accountID: String, root: URL, snapshot: URL) throws {
+        let folder = store.accountDirectory(root: root, accountID: accountID)
+        try FileSafety.privateDirectory(folder)
+        let json: [String: Any] = ["accountID": accountID, "rootPath": root.path, "snapshotPath": snapshot.path, "connectedAt": 0]
+        try JSONSerialization.data(withJSONObject: json).write(to: folder.appendingPathComponent("connection.json"))
     }
 
-    func testOnlySnapshotsUsedBySavedConnectionsAreKept() throws {
-        XCTAssertEqual(AccountConnectionStore().snapshotDirectory.path, SnapshotService.defaultDirectory.path)
+    func testSnapshotsAreBuiltInTheSystemTemporaryFolderNotApplicationSupport() {
+        let store = AccountConnectionStore()
+        XCTAssertEqual(store.snapshotDirectory.path, SnapshotService.defaultDirectory.path)
+        XCTAssertTrue(store.snapshotDirectory.path.hasPrefix(FileManager.default.temporaryDirectory.path))
+        XCTAssertFalse(store.snapshotDirectory.path.contains("Application Support"))
+        XCTAssertTrue(store.legacySnapshotDirectory.path.hasSuffix("Application Support/WeChatStorage/Snapshots"))
+        XCTAssertTrue(AutomaticConnection.defaultWorkingDirectory.path.hasPrefix(FileManager.default.temporaryDirectory.path))
+        // A store in a custom folder keeps its snapshots beside it.
+        let custom = AccountConnectionStore(directory: temporary.appendingPathComponent("connections"))
+        XCTAssertEqual(custom.snapshotDirectory.path, temporary.appendingPathComponent("Snapshots").path)
+    }
+
+    func testReconnectRemovesTheSnapshotAnEarlierVersionKeptButNothingOutside() throws {
         let store = AccountConnectionStore(directory: temporary.appendingPathComponent("connections"))
-        XCTAssertEqual(store.snapshotDirectory.path, temporary.appendingPathComponent("Snapshots").path)
         let root = temporary.appendingPathComponent("Data")
-        func snapshot() throws -> URL {
-            let url = store.snapshotDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("db_storage")
+        let kept = store.legacySnapshotDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("db_storage")
+        try FileSafety.privateDirectory(kept)
+        try saveLegacyConnection(store, accountID: "a", root: root, snapshot: kept)
+        XCTAssertEqual(store.saved(accountID: "a", root: root)?.snapshotPath, kept.path)
+        try store.save(accountID: "a", root: root)
+        XCTAssertFalse(exists(kept.deletingLastPathComponent()))
+        XCTAssertNil(store.saved(accountID: "a", root: root)?.snapshotPath)
+        XCTAssertNotNil(store.saved(accountID: "a", root: root))
+        // A recorded snapshot outside the snapshot folders is never removed.
+        let outside = temporary.appendingPathComponent("elsewhere/\(UUID().uuidString)/db_storage")
+        try FileSafety.privateDirectory(outside)
+        try saveLegacyConnection(store, accountID: "c", root: root, snapshot: outside)
+        try store.save(accountID: "c", root: root)
+        XCTAssertTrue(exists(outside))
+    }
+
+    func testPruneRemovesEverySnapshotLeftBehindOnceOutOfGrace() throws {
+        let snapshots = temporary.appendingPathComponent("tmp-snapshots")
+        let store = AccountConnectionStore(directory: temporary.appendingPathComponent("connections"), snapshotDirectory: snapshots)
+        let root = temporary.appendingPathComponent("Data")
+        func snapshot(in folder: URL) throws -> URL {
+            let url = folder.appendingPathComponent(UUID().uuidString).appendingPathComponent("db_storage")
             try FileSafety.privateDirectory(url); return url
         }
-        func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
-        let used = try snapshot(), leftover = try snapshot(), forgotten = try snapshot()
-        let unrelated = store.snapshotDirectory.appendingPathComponent("not-a-snapshot")
+        let interrupted = try snapshot(in: snapshots)
+        // Earlier versions kept the snapshot a saved connection named; it is no longer used either.
+        let legacyUsed = try snapshot(in: store.legacySnapshotDirectory), legacyLeftover = try snapshot(in: store.legacySnapshotDirectory)
+        try saveLegacyConnection(store, accountID: "a", root: root, snapshot: legacyUsed)
+        let unrelated = snapshots.appendingPathComponent("not-a-snapshot")
         try FileSafety.privateDirectory(unrelated)
-        try store.save(accountID: "a", root: root, snapshot: used)
-        try store.save(accountID: "b", root: root, snapshot: forgotten)
         // A just-written folder is within the grace period, as a snapshot still being created would be.
-        XCTAssertEqual(store.pruneUnusedSnapshots(), 0)
-        XCTAssertEqual(store.pruneUnusedSnapshots(now: Date().addingTimeInterval(3600)), 1)
-        XCTAssertFalse(exists(leftover.deletingLastPathComponent()))
-        XCTAssertTrue(exists(used) && exists(forgotten) && exists(unrelated))
-        try store.forget(accountID: "b", root: root)
-        XCTAssertFalse(exists(forgotten.deletingLastPathComponent()))
-        XCTAssertTrue(exists(used))
+        XCTAssertEqual(store.pruneSnapshots(), 0)
+        XCTAssertEqual(store.pruneSnapshots(now: Date().addingTimeInterval(7200)), 3)
+        for url in [interrupted, legacyUsed, legacyLeftover] { XCTAssertFalse(exists(url.deletingLastPathComponent())) }
+        XCTAssertTrue(exists(unrelated))
+        // The saved keys and connection stay, so the next connection needs no login.
+        XCTAssertNotNil(store.saved(accountID: "a", root: root))
+    }
+
+    func testPruneSessionsKeepsSessionsInUseOrRecent() throws {
+        let current = temporary.appendingPathComponent("KeyCapture"), legacy = temporary.appendingPathComponent("legacy/KeyCapture")
+        func session(in folder: URL) throws -> URL {
+            let url = folder.appendingPathComponent(UUID().uuidString)
+            try FileSafety.privateDirectory(url.appendingPathComponent("WeChat.app/Contents/MacOS")); return url
+        }
+        let finished = try session(in: current), running = try session(in: current), old = try session(in: legacy)
+        let later = Date().addingTimeInterval(7200)
+        XCTAssertEqual(AutomaticConnection.pruneSessions(in: [current, legacy], now: Date(), grace: 3600, isInUse: { _ in false }), 0)
+        XCTAssertEqual(AutomaticConnection.pruneSessions(in: [current, legacy], now: later, grace: 3600,
+            isInUse: { $0.lastPathComponent == running.lastPathComponent }), 2)
+        XCTAssertFalse(exists(finished) || exists(old))
+        XCTAssertTrue(exists(running))
     }
 
     func testNamesAndMessagesStayScopedWhenAccountsHaveSameContactIDs() throws {
@@ -86,8 +116,8 @@ final class AccountConnectionTests: XCTestCase {
         let rootA = temporary.appendingPathComponent("root-a"), rootB = temporary.appendingPathComponent("root-b")
         try FileSafety.privateDirectory(rootA); try FileSafety.privateDirectory(rootB)
         let store = AccountConnectionStore(directory: temporary.appendingPathComponent("connections"))
-        try store.save(accountID: "a", root: rootA, snapshot: temporary.appendingPathComponent("snapshot-a"))
-        try store.save(accountID: "b", root: rootA, snapshot: temporary.appendingPathComponent("snapshot-b"))
+        try store.save(accountID: "a", root: rootA)
+        try store.save(accountID: "b", root: rootA)
         XCTAssertNotEqual(store.keyFile(root: rootA, accountID: "a"), store.keyFile(root: rootA, accountID: "b"))
         XCTAssertNotEqual(store.keyFile(root: rootA, accountID: "a"), store.keyFile(root: rootB, accountID: "a"))
         XCTAssertNil(store.saved(accountID: "a", root: rootB))

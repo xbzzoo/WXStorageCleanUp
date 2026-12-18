@@ -36,9 +36,7 @@ public enum SnapshotService {
         URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent("build/dependencies/prefix")
     }
-    public static var defaultDirectory: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/WeChatStorage/Snapshots")
-    }
+    public static var defaultDirectory: URL { AccountConnectionStore.defaultSnapshotDirectory }
     public static func sqlcipherURL() -> URL? {
         let paths: [String?] = [Bundle.main.resourceURL.map { $0.appendingPathComponent("sqlcipher").path },
             developmentDependencyRoot.appendingPathComponent("bin/sqlcipher").path,
